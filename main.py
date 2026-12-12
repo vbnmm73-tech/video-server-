@@ -1,9 +1,13 @@
-import json
+import asyncio
+import html as htmllib
+import os
+import random
 import re
+import tempfile
 import time
 import uuid
-from typing import Dict, Any, List, Optional
-from urllib.parse import quote
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import yt_dlp
@@ -12,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="VideoVault Extractor API", version="3.0.0")
+app = FastAPI(title="VideoVault Extractor API", version="4.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,514 +29,881 @@ app.add_middleware(
 CACHE: Dict[str, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 1800
 
+UA_BROWSER = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+UA_FACEBOOK = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+UA_TWITTERBOT = "Twitterbot/1.0"
+UA_GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+UA_CURL = "curl/8.5.0"
+
 BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    )
+    "User-Agent": UA_BROWSER,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
 }
+
+IMG_EXTS = ("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic")
+VID_EXTS = ("mp4", "mov", "webm", "m4v", "mkv")
+CT_TO_EXT = {
+    "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp",
+    "image/gif": "gif", "image/bmp": "bmp", "image/avif": "avif", "image/heic": "heic",
+    "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "video/x-m4v": "m4v",
+}
+EXT_TO_MIME = {
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+    "gif": "image/gif", "bmp": "image/bmp", "avif": "image/avif", "heic": "image/heic",
+    "mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm", "m4v": "video/x-m4v",
+    "mkv": "video/x-matroska",
+}
+SHORT_HOSTS = (
+    "t.co", "t.snapchat.com", "vm.tiktok.com", "vt.tiktok.com", "fb.watch", "bit.ly",
+    "tinyurl.com", "goo.gl", "ow.ly", "buff.ly", "is.gd", "cutt.ly", "instagr.am", "fb.me",
+)
+
+# أقصى عدد عناصر في المنشور المتعدد (ألبوم)
+MAX_ITEMS = 10
 
 
 class ExtractRequest(BaseModel):
     url: str
 
 
+# ───────────────────────── أدوات عامة ─────────────────────────
+
 def cleanup_cache() -> None:
     now = time.time()
     expired = [k for k, v in CACHE.items() if now - v["created_at"] > CACHE_TTL_SECONDS]
     for k in expired:
         CACHE.pop(k, None)
-    if len(CACHE) > 300:
-        oldest = sorted(CACHE.items(), key=lambda x: x[1]["created_at"])[:80]
+    if len(CACHE) > 400:
+        oldest = sorted(CACHE.items(), key=lambda x: x[1]["created_at"])[:120]
         for k, _ in oldest:
             CACHE.pop(k, None)
 
 
+def clean_url(text: str) -> Optional[str]:
+    """يستخرج أول رابط من أي نص (حتى لو الرابط ملصوق مع كلام)."""
+    if not text:
+        return None
+    m = re.search(r"https?://[^\s<>\"'«»]+", text.strip(), re.I)
+    if not m:
+        return None
+    url = m.group(0).rstrip(".,;:!?)]}،؛؟»”’")
+    return url or None
+
+
+def host_of(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def host_is(host: str, *domains: str) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
 def detect_platform(url: str) -> str:
-    lower = url.lower()
-    if "tiktok.com" in lower:
+    h = host_of(url)
+    if host_is(h, "tiktok.com"):
         return "tiktok"
-    if "instagram.com" in lower:
+    if host_is(h, "instagram.com", "instagr.am"):
         return "instagram"
-    if "facebook.com" in lower or "fb.watch" in lower or "fb.com" in lower:
+    if host_is(h, "facebook.com", "fb.watch", "fb.com", "fb.me"):
         return "facebook"
-    if "twitter.com" in lower or "x.com" in lower or "t.co/" in lower:
+    if host_is(h, "twitter.com", "x.com", "t.co", "fxtwitter.com", "vxtwitter.com",
+               "fixupx.com", "fixvx.com", "twittpr.com"):
         return "twitter"
-    if "snapchat.com" in lower:
+    if host_is(h, "snapchat.com", "snap.com"):
         return "snapchat"
     return "other"
 
 
 def sanitize_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "", name).strip()
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', " ", name or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if not cleaned:
         cleaned = "media"
-    return cleaned[:60]
+    return cleaned[:60].strip(" .") or "media"
 
 
-async def fetch_content_length_mb(url: str, headers: Dict[str, str]) -> Optional[float]:
+def ext_from_url(url: str) -> Optional[str]:
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as client:
-            r = await client.head(url, headers=headers)
-            cl = r.headers.get("content-length")
-            if cl and cl.isdigit():
-                return round(int(cl) / (1024 * 1024), 2)
+        p = urlparse(url)
+        m = re.search(r"\.([A-Za-z0-9]{2,5})$", p.path)
+        if m and m.group(1).lower() in IMG_EXTS + VID_EXTS:
+            return m.group(1).lower().replace("jpeg", "jpg")
+        q = parse_qs(p.query)
+        for key in ("format", "ext"):
+            if key in q and q[key] and q[key][0].lower() in IMG_EXTS + VID_EXTS:
+                return q[key][0].lower().replace("jpeg", "jpg")
     except Exception:
         pass
     return None
 
 
-def estimate_size_mb(fmt: Dict[str, Any], duration: Any) -> Dict[str, Any]:
-    size = fmt.get("filesize") or fmt.get("filesize_approx")
-    if size and isinstance(size, (int, float)) and size > 0:
-        return {"size_mb": round(size / (1024 * 1024), 2), "is_estimated": False}
-
-    tbr = fmt.get("tbr")
-    if tbr and duration and isinstance(tbr, (int, float)) and isinstance(duration, (int, float)):
-        est_mb = (tbr * 1000 / 8) * duration / (1024 * 1024)
-        if est_mb > 0.05:
-            return {"size_mb": round(est_mb, 2), "is_estimated": True}
-
-    return {"size_mb": None, "is_estimated": True}
-
-
-async def extract_twitter_fx(url: str) -> Optional[Dict[str, Any]]:
-    """استخراج فيديوهات أو صور تويتر/X عبر FxTwitter و VxTwitter عند حظر yt-dlp"""
-    # حل الروابط المختصرة t.co أولاً
-    resolved_url = url
-    if "t.co/" in url.lower():
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-                r = await client.get(url, headers=BROWSER_HEADERS)
-                resolved_url = str(r.url)
-        except Exception:
-            pass
-
-    m = re.search(r"(?:twitter\.com|x\.com)/([^/]+)/status/(\d+)", resolved_url, re.IGNORECASE)
-    if not m:
-        m_id = re.search(r"/status/(\d+)", resolved_url)
-        if not m_id:
-            return None
-        user, status_id = "i", m_id.group(1)
-    else:
-        user, status_id = m.group(1), m.group(2)
-
-    async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-        # محاولة 1: FxTwitter
-        try:
-            r = await client.get(
-                f"https://api.fxtwitter.com/{user}/status/{status_id}",
-                headers=BROWSER_HEADERS,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                tweet = data.get("tweet") or {}
-                title = (tweet.get("text") or f"X Post {status_id}").strip()
-                safe_base = sanitize_filename(title)
-                media = tweet.get("media") or {}
-                videos = media.get("videos") or []
-                photos = media.get("photos") or []
-
-                if videos:
-                    v = videos[0]
-                    variants = v.get("variants") or []
-                    mp4_vars = [
-                        vr for vr in variants
-                        if vr.get("url") and (vr.get("content_type") == "video/mp4" or ".mp4" in vr.get("url", ""))
-                    ]
-                    if not mp4_vars and v.get("url"):
-                        mp4_vars = [{"url": v["url"], "bitrate": 0}]
-
-                    mp4_vars.sort(key=lambda x: x.get("bitrate") or 0, reverse=True)
-                    formats_out: List[Dict[str, Any]] = []
-                    for idx, vr in enumerate(mp4_vars[:4]):
-                        v_url = vr["url"]
-                        res_match = re.search(r"/(\d+)x(\d+)/", v_url)
-                        h = int(res_match.group(2)) if res_match else 0
-                        label = f"{h}p" if h > 0 else f"جودة {idx + 1}"
-                        if idx == 0 and h >= 720:
-                            label = f"{h}p (أعلى جودة)"
-                        elif idx == 0 and h == 0:
-                            label = "أعلى جودة متاحة"
-
-                        size_mb = await fetch_content_length_mb(v_url, BROWSER_HEADERS)
-                        token = uuid.uuid4().hex
-                        CACHE[token] = {
-                            "direct_url": v_url,
-                            "headers": BROWSER_HEADERS,
-                            "filename": f"{safe_base}.mp4",
-                            "media_type": "video",
-                            "created_at": time.time(),
-                        }
-                        formats_out.append({
-                            "token": token,
-                            "label": label,
-                            "height": h,
-                            "size_mb": size_mb,
-                            "is_estimated": False,
-                            "direct_url": v_url,
-                            "media_type": "video",
-                        })
-
-                    if formats_out:
-                        first = formats_out[0]
-                        return {
-                            "token": first["token"],
-                            "title": title,
-                            "platform": "twitter",
-                            "media_type": "video",
-                            "filename": f"{safe_base}.mp4",
-                            "direct_url": first["direct_url"],
-                            "formats": formats_out,
-                        }
-
-                if photos:
-                    formats_out = []
-                    for idx, ph in enumerate(photos):
-                        p_url = ph.get("url")
-                        if not p_url:
-                            continue
-                        size_mb = await fetch_content_length_mb(p_url, BROWSER_HEADERS)
-                        token = uuid.uuid4().hex
-                        CACHE[token] = {
-                            "direct_url": p_url,
-                            "headers": BROWSER_HEADERS,
-                            "filename": f"{safe_base}_{idx + 1}.jpg",
-                            "media_type": "image",
-                            "created_at": time.time(),
-                        }
-                        formats_out.append({
-                            "token": token,
-                            "label": f"صورة {idx + 1} (جودة أصلية)" if len(photos) > 1 else "صورة بجودة أصلية",
-                            "height": ph.get("height") or 0,
-                            "size_mb": size_mb,
-                            "is_estimated": False,
-                            "direct_url": p_url,
-                            "media_type": "image",
-                        })
-                    if formats_out:
-                        first = formats_out[0]
-                        return {
-                            "token": first["token"],
-                            "title": title,
-                            "platform": "twitter",
-                            "media_type": "image",
-                            "filename": f"{safe_base}.jpg",
-                            "direct_url": first["direct_url"],
-                            "formats": formats_out,
-                        }
-        except Exception:
-            pass
-
-        # محاولة 2: VxTwitter
-        try:
-            r = await client.get(
-                f"https://api.vxtwitter.com/{user}/status/{status_id}",
-                headers=BROWSER_HEADERS,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                title = (data.get("text") or f"X Post {status_id}").strip()
-                safe_base = sanitize_filename(title)
-                media_ext = data.get("media_extended") or []
-                formats_out = []
-                for idx, m_item in enumerate(media_ext):
-                    m_url = m_item.get("url")
-                    m_type = "image" if m_item.get("type") == "image" else "video"
-                    ext = "jpg" if m_type == "image" else "mp4"
-                    if not m_url:
-                        continue
-                    size_mb = await fetch_content_length_mb(m_url, BROWSER_HEADERS)
-                    token = uuid.uuid4().hex
-                    CACHE[token] = {
-                        "direct_url": m_url,
-                        "headers": BROWSER_HEADERS,
-                        "filename": f"{safe_base}_{idx + 1}.{ext}",
-                        "media_type": m_type,
-                        "created_at": time.time(),
-                    }
-                    formats_out.append({
-                        "token": token,
-                        "label": "صورة بجودة أصلية" if m_type == "image" else f"فيديو {idx + 1}",
-                        "height": 0,
-                        "size_mb": size_mb,
-                        "is_estimated": False,
-                        "direct_url": m_url,
-                        "media_type": m_type,
-                    })
-                if formats_out:
-                    first = formats_out[0]
-                    return {
-                        "token": first["token"],
-                        "title": title,
-                        "platform": "twitter",
-                        "media_type": first["media_type"],
-                        "filename": f"{safe_base}.mp4",
-                        "direct_url": first["direct_url"],
-                        "formats": formats_out,
-                    }
-        except Exception:
-            pass
-
+def mb(size_bytes: Optional[int]) -> Optional[float]:
+    if size_bytes and size_bytes > 0:
+        return round(size_bytes / (1024 * 1024), 2)
     return None
 
 
-async def extract_snapchat_or_image_fallback(url: str, platform: str) -> Optional[Dict[str, Any]]:
-    """استخراج احتياطي لسناب شات أو منشورات الصور (مثل صور إنستقرام وفيسبوك)"""
+def unescape_url(u: str) -> str:
+    u = htmllib.unescape(u)
+    u = u.replace("\\u002F", "/").replace("\\u0026", "&").replace("\\/", "/").replace("\\u003D", "=")
+    return u.strip().strip("\\")
+
+
+def hd_label(h: int) -> str:
+    if h >= 1080:
+        return f"{h}p (جودة عالية HD)"
+    if h >= 720:
+        return f"{h}p (HD)"
+    if h > 0:
+        return f"{h}p"
+    return "أفضل جودة متاحة"
+
+
+# ───────────────────────── فحص الروابط والأحجام ─────────────────────────
+
+async def probe_media(url: str, headers: Optional[Dict[str, str]] = None) -> Tuple[Optional[int], str, int]:
+    """يرجع (الحجم بالبايت، نوع المحتوى، رمز الحالة) بدون تحميل الملف.
+    يجرّب HEAD ثم GET بنطاق صغير ثم GET عادي، ويقرأ الترويسات فقط."""
+    h = dict(headers or {})
+    h.setdefault("User-Agent", UA_BROWSER)
+    h["Accept-Encoding"] = "identity"
+    size: Optional[int] = None
+    ctype = ""
+    status = 0
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-            r = await client.get(url, headers=BROWSER_HEADERS)
-            if r.status_code >= 400:
-                return None
-            html = r.text
-
-            title_match = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-            title = title_match.group(1) if title_match else f"{platform} Media"
-            safe_base = sanitize_filename(title)
-
-            # البحث عن فيديو أولاً (خاصة لسناب شات)
-            vid_urls = re.findall(r'https://[^\s"\'<>]+?\.mp4[^\s"\'<>]*', html)
-            og_vid = re.search(r'<meta[^>]+property=["\']og:video(?::url)?["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-            chosen_vid = og_vid.group(1) if og_vid else (vid_urls[0] if vid_urls else None)
-
-            if chosen_vid:
-                chosen_vid = chosen_vid.replace("&amp;", "&").replace("\\u002F", "/")
-                size_mb = await fetch_content_length_mb(chosen_vid, BROWSER_HEADERS)
-                token = uuid.uuid4().hex
-                CACHE[token] = {
-                    "direct_url": chosen_vid,
-                    "headers": BROWSER_HEADERS,
-                    "filename": f"{safe_base}.mp4",
-                    "media_type": "video",
-                    "created_at": time.time(),
-                }
-                return {
-                    "token": token,
-                    "title": title,
-                    "platform": platform,
-                    "media_type": "video",
-                    "filename": f"{safe_base}.mp4",
-                    "direct_url": chosen_vid,
-                    "formats": [{
-                        "token": token,
-                        "label": "أفضل جودة متاحة",
-                        "height": 0,
-                        "size_mb": size_mb,
-                        "is_estimated": False,
-                        "direct_url": chosen_vid,
-                        "media_type": "video",
-                    }],
-                }
-
-            # البحث عن صورة (og:image)
-            og_img = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-            if og_img:
-                img_url = og_img.group(1).replace("&amp;", "&")
-                if not any(bad in img_url.lower() for bad in ["favicon", "logo", "static.cdninstagram.com/rsrc"]):
-                    size_mb = await fetch_content_length_mb(img_url, BROWSER_HEADERS)
-                    token = uuid.uuid4().hex
-                    CACHE[token] = {
-                        "direct_url": img_url,
-                        "headers": BROWSER_HEADERS,
-                        "filename": f"{safe_base}.jpg",
-                        "media_type": "image",
-                        "created_at": time.time(),
-                    }
-                    return {
-                        "token": token,
-                        "title": title,
-                        "platform": platform,
-                        "media_type": "image",
-                        "filename": f"{safe_base}.jpg",
-                        "direct_url": img_url,
-                        "formats": [{
-                            "token": token,
-                            "label": "صورة بجودة أصلية",
-                            "height": 0,
-                            "size_mb": size_mb,
-                            "is_estimated": False,
-                            "direct_url": img_url,
-                            "media_type": "image",
-                        }],
-                    }
+        async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(8.0)) as c:
+            # 1) HEAD
+            try:
+                r = await c.head(url, headers=h)
+                status = r.status_code
+                if r.status_code < 400:
+                    ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    cl = r.headers.get("content-length")
+                    if cl and cl.isdigit() and int(cl) > 0:
+                        return int(cl), ctype, status
+            except Exception:
+                pass
+            # 2) GET بنطاق bytes=0-0 (نقرأ الترويسات فقط ثم نغلق)
+            try:
+                async with c.stream("GET", url, headers={**h, "Range": "bytes=0-0"}) as r:
+                    status = r.status_code
+                    if r.status_code < 400:
+                        ctype = (r.headers.get("content-type") or ctype).split(";")[0].strip().lower()
+                        cr = r.headers.get("content-range")
+                        if cr and "/" in cr:
+                            total = cr.rsplit("/", 1)[1].strip()
+                            if total.isdigit():
+                                return int(total), ctype, status
+                        cl = r.headers.get("content-length")
+                        if r.status_code == 200 and cl and cl.isdigit() and int(cl) > 1:
+                            return int(cl), ctype, status
+            except Exception:
+                pass
+            # 3) GET عادي (ترويسات فقط)
+            try:
+                async with c.stream("GET", url, headers=h) as r:
+                    status = r.status_code
+                    if r.status_code < 400:
+                        ctype = (r.headers.get("content-type") or ctype).split(";")[0].strip().lower()
+                        cl = r.headers.get("content-length")
+                        if cl and cl.isdigit() and int(cl) > 0:
+                            size = int(cl)
+            except Exception:
+                pass
     except Exception:
         pass
+    return size, ctype, status
+
+
+async def expand_short_url(url: str) -> str:
+    h = host_of(url)
+    is_short = host_is(h, *SHORT_HOSTS) or (host_is(h, "snapchat.com") and "/t/" in url)
+    if not is_short:
+        return url
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(10.0)) as c:
+            # User-Agent بسيط لأن t.co يرد بصفحة HTML (meta refresh) للمتصفحات
+            async with c.stream("GET", url, headers={"User-Agent": UA_CURL}) as r:
+                final = str(r.url)
+                if host_is(host_of(final), "t.co"):
+                    body = b""
+                    async for chunk in r.aiter_bytes():
+                        body += chunk
+                        if len(body) > 8192:
+                            break
+                    m = re.search(r'(?:URL=|location\.replace\(")\s*([^"\'>\s)]+)',
+                                  body.decode("utf-8", "ignore"), re.I)
+                    if m:
+                        final = unescape_url(m.group(1))
+                return final
+    except Exception:
+        return url
+
+
+# ───────────────────────── بناء النتائج ─────────────────────────
+
+def register(direct_url: str, headers: Optional[Dict[str, str]], filename: str,
+             media_type: str, ext: str, size_bytes: Optional[int] = None) -> str:
+    token = uuid.uuid4().hex
+    CACHE[token] = {
+        "direct_url": direct_url,
+        "headers": headers or {"User-Agent": UA_BROWSER},
+        "filename": filename,
+        "media_type": media_type,
+        "ext": ext,
+        "size_bytes": size_bytes,
+        "created_at": time.time(),
+    }
+    return token
+
+
+async def make_format(
+    url: str,
+    headers: Optional[Dict[str, str]],
+    base_name: str,
+    media_type: str,
+    label: str,
+    height: int = 0,
+    ext: Optional[str] = None,
+    exact_bytes: Optional[int] = None,
+    est_bytes: Optional[int] = None,
+) -> Dict[str, Any]:
+    """يبني عنصر جودة واحد ويحسب حجمه الفعلي (أو التقديري إن تعذر)."""
+    size_bytes = exact_bytes
+    ctype = ""
+    if not size_bytes:
+        size_bytes, ctype, _ = await probe_media(url, headers)
+    is_est = False
+    if not size_bytes and est_bytes:
+        size_bytes, is_est = est_bytes, True
+
+    if not ext:
+        ext = CT_TO_EXT.get(ctype) or ext_from_url(url) or ("jpg" if media_type == "image" else "mp4")
+    filename = f"{base_name}.{ext}"
+    token = register(url, headers, filename, media_type, ext, None if is_est else size_bytes)
+    return {
+        "token": token,
+        "label": label,
+        "height": height,
+        "size_mb": mb(size_bytes),
+        "is_estimated": is_est,
+        "direct_url": url,
+        "media_type": media_type,
+        "ext": ext,
+        "filename": filename,
+    }
+
+
+def build_result(title: str, platform: str, formats: List[Dict[str, Any]],
+                 thumbnail: Optional[str] = None, duration: Optional[float] = None) -> Dict[str, Any]:
+    first = formats[0]
+    return {
+        "token": first["token"],
+        "title": title,
+        "platform": platform,
+        "media_type": first["media_type"],
+        "thumbnail": thumbnail,
+        "duration": duration,
+        "filesize": first["size_mb"],
+        "filename": first["filename"],
+        "direct_url": first["direct_url"],
+        "formats": formats,
+    }
+
+
+def twimg_orig(url: str) -> str:
+    """صور تويتر بأعلى جودة (orig)."""
+    try:
+        p = urlparse(url)
+        if p.hostname and p.hostname.lower() == "pbs.twimg.com" and p.path.startswith("/media/"):
+            m = re.match(r"/media/([^./:]+)(?:\.([A-Za-z0-9]+))?", p.path)
+            if m:
+                fmt = m.group(2) or (parse_qs(p.query).get("format") or ["jpg"])[0]
+                return f"https://pbs.twimg.com/media/{m.group(1)}?format={fmt}&name=orig"
+    except Exception:
+        pass
+    return url
+
+
+async def _image_format(primary: str, fallback: Optional[str], base: str, label: str) -> Optional[Dict[str, Any]]:
+    """يجرب رابط الصورة الأفضل أولاً ثم البديل."""
+    for u in [primary, fallback]:
+        if not u:
+            continue
+        size, ctype, status = await probe_media(u, {"User-Agent": UA_BROWSER})
+        if 0 < status < 400 and (ctype.startswith("image/") or ctype in ("", "application/octet-stream")):
+            return await make_format(u, {"User-Agent": UA_BROWSER}, base, "image", label, 0,
+                                     CT_TO_EXT.get(ctype), size)
     return None
 
 
-async def collect_quality_formats(info: Dict[str, Any], safe_name: str) -> List[Dict[str, Any]]:
-    formats = info.get("formats") or []
-    duration = info.get("duration")
-    default_headers = info.get("http_headers") or BROWSER_HEADERS
+# ───────────────────────── تويتر / X ─────────────────────────
 
-    candidates = [
-        f
-        for f in formats
-        if f.get("url")
-        and f.get("ext") == "mp4"
-        and f.get("vcodec") not in (None, "none")
-        and f.get("acodec") not in (None, "none")
-        and f.get("protocol") in (None, "http", "https")
-    ]
+def _tw_variants_to_items(variants: List[Dict[str, Any]], duration: Optional[float]) -> List[Dict[str, Any]]:
+    """يحوّل قائمة variants إلى جودات mp4 (واحدة لكل ارتفاع)."""
+    mp4s = []
+    for vr in variants or []:
+        u = vr.get("url") or ""
+        ct = (vr.get("content_type") or "").lower()
+        if not u:
+            continue
+        if ct == "video/mp4" or ".mp4" in u.split("?")[0]:
+            m = re.search(r"/(\d{2,5})x(\d{2,5})/", u)
+            mp4s.append({
+                "url": u,
+                "bitrate": vr.get("bitrate") or 0,
+                # الدقة الحقيقية = الضلع الأصغر (فيديو عمودي 720x1280 هو 720p)
+                "height": min(int(m.group(1)), int(m.group(2))) if m else int(vr.get("height") or 0),
+            })
+    best: Dict[int, Dict[str, Any]] = {}
+    for v in mp4s:
+        cur = best.get(v["height"])
+        if not cur or v["bitrate"] > cur["bitrate"]:
+            best[v["height"]] = v
+    out = sorted(best.values(), key=lambda x: (x["height"], x["bitrate"]), reverse=True)
+    for v in out:
+        v["duration"] = duration
+    return out[:4]
 
-    if not candidates:
-        candidates = [
-            f
-            for f in formats
-            if f.get("url")
-            and f.get("ext") == "mp4"
-            and f.get("vcodec") not in (None, "none")
-            and f.get("protocol") in (None, "http", "https")
-        ]
 
-    if not candidates:
-        candidates = [
-            f
-            for f in formats
-            if f.get("url")
-            and f.get("vcodec") not in (None, "none")
-            and f.get("acodec") not in (None, "none")
-            and f.get("protocol") in (None, "http", "https")
-        ]
+def parse_fxtwitter(data: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    tw = data.get("tweet") or {}
+    text = (tw.get("text") or "").strip()
+    items: List[Dict[str, Any]] = []
 
-    by_height: Dict[int, Dict[str, Any]] = {}
-    for f in candidates:
-        h = f.get("height") or 0
-        existing = by_height.get(h)
-        if not existing or (f.get("tbr") or 0) > (existing.get("tbr") or 0):
-            by_height[h] = f
+    def grab(tweet: Dict[str, Any]) -> None:
+        media = tweet.get("media") or {}
+        all_media = media.get("all") or []
+        if not all_media:
+            all_media = [dict(v, type=v.get("type") or "video") for v in (media.get("videos") or [])]
+            all_media += [dict(p, type="photo") for p in (media.get("photos") or [])]
+        for m in all_media:
+            t = (m.get("type") or "").lower()
+            if t in ("video", "gif", "animated_gif"):
+                variants = m.get("variants") or []
+                if not variants and m.get("url"):
+                    variants = [{"url": m["url"], "content_type": "video/mp4", "bitrate": 0,
+                                 "height": m.get("height") or 0}]
+                vs = _tw_variants_to_items(variants, m.get("duration"))
+                if not vs and m.get("url"):
+                    vs = [{"url": m["url"], "bitrate": 0, "height": int(m.get("height") or 0),
+                           "duration": m.get("duration")}]
+                if vs:
+                    items.append({"kind": "video", "variants": vs, "thumb": m.get("thumbnail_url")})
+            elif t in ("photo", "image"):
+                if m.get("url"):
+                    items.append({"kind": "image", "url": m["url"]})
 
-    sorted_formats = sorted(by_height.values(), key=lambda f: f.get("height") or 0, reverse=True)
+    grab(tw)
+    if not items and tw.get("quote"):
+        grab(tw["quote"])
+    return text, items
 
-    if not sorted_formats and info.get("url"):
-        sorted_formats = [
-            {
-                "url": info["url"],
-                "height": info.get("height") or 0,
-                "http_headers": default_headers,
-                "filesize": info.get("filesize") or info.get("filesize_approx"),
-                "tbr": info.get("tbr"),
-            }
-        ]
 
-    if not sorted_formats:
-        raise ValueError("لم يتم العثور على رابط فيديو مباشر لهذا المنشور.")
+def parse_vxtwitter(data: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    text = (data.get("text") or "").strip()
+    items: List[Dict[str, Any]] = []
 
-    result: List[Dict[str, Any]] = []
-    for f in sorted_formats[:6]:
-        h = f.get("height") or 0
-        if h >= 1080:
-            label = f"{h}p (جودة عالية HD)"
-        elif h >= 720:
-            label = f"{h}p (HD)"
-        elif h > 0:
-            label = f"{h}p"
+    def grab(d: Dict[str, Any]) -> None:
+        for m in d.get("media_extended") or []:
+            t = (m.get("type") or "").lower()
+            u = m.get("url")
+            if not u:
+                continue
+            if t == "image":
+                items.append({"kind": "image", "url": u})
+            else:
+                size = m.get("size") or {}
+                items.append({"kind": "video", "thumb": m.get("thumbnail_url"), "variants": [{
+                    "url": u, "bitrate": 0, "height": int(size.get("height") or 0),
+                    "duration": (m.get("duration_millis") or 0) / 1000.0 or None}]})
+
+    grab(data)
+    if not items and data.get("qrt"):
+        grab(data["qrt"])
+    return text, items
+
+
+def parse_syndication(data: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    text = (data.get("text") or "").strip()
+    items: List[Dict[str, Any]] = []
+
+    def grab(d: Dict[str, Any]) -> None:
+        for m in d.get("mediaDetails") or []:
+            t = (m.get("type") or "").lower()
+            if t in ("video", "animated_gif"):
+                vi = m.get("video_info") or {}
+                dur = (vi.get("duration_millis") or 0) / 1000.0 or None
+                vs = _tw_variants_to_items(vi.get("variants") or [], dur)
+                if vs:
+                    items.append({"kind": "video", "variants": vs, "thumb": m.get("media_url_https")})
+            elif t == "photo" and m.get("media_url_https"):
+                items.append({"kind": "image", "url": m["media_url_https"]})
+
+    grab(data)
+    if not items and data.get("quoted_tweet"):
+        grab(data["quoted_tweet"])
+    return text, items
+
+
+async def tw_items_to_result(text: str, items: List[Dict[str, Any]], status_id: str) -> Optional[Dict[str, Any]]:
+    if not items:
+        return None
+    title = text or f"X Post {status_id}"
+    base = sanitize_filename(title)
+    tasks = []
+    thumb = None
+    n_items = len(items)
+    for i, it in enumerate(items[:MAX_ITEMS]):
+        prefix = f"{i + 1}. " if n_items > 1 else ""
+        suffix = f"_{i + 1}" if n_items > 1 else ""
+        if it["kind"] == "video":
+            thumb = thumb or it.get("thumb")
+            for j, v in enumerate(it["variants"]):
+                h = v["height"]
+                label = hd_label(h) if h else (f"جودة {j + 1}" if j else "أعلى جودة متاحة")
+                if j == 0 and h >= 720:
+                    label = f"{h}p (أعلى جودة)"
+                est = None
+                if v.get("bitrate") and v.get("duration"):
+                    est = int(v["bitrate"] / 8 * v["duration"])
+                tasks.append(make_format(
+                    v["url"], {"User-Agent": UA_BROWSER}, base + suffix, "video",
+                    f"{prefix}{label}", h, "mp4", None, est))
         else:
-            label = "أفضل جودة متاحة"
+            orig = twimg_orig(it["url"])
+            tasks.append(_image_format(
+                orig, it["url"] if orig != it["url"] else None, base + suffix,
+                f"{prefix}صورة (جودة أصلية)" if n_items > 1 else "صورة بجودة أصلية"))
+    formats = [f for f in await asyncio.gather(*tasks) if f]
+    if not formats:
+        return None
+    return build_result(title, "twitter", formats, thumbnail=thumb)
 
-        headers = f.get("http_headers") or default_headers
-        size_info = estimate_size_mb(f, duration)
-        if size_info["size_mb"] is None:
-            exact_mb = await fetch_content_length_mb(f["url"], headers)
-            if exact_mb is not None:
-                size_info = {"size_mb": exact_mb, "is_estimated": False}
 
-        token = uuid.uuid4().hex
-        CACHE[token] = {
-            "direct_url": f["url"],
-            "headers": headers,
-            "filename": safe_name,
-            "media_type": "video",
-            "created_at": time.time(),
-        }
+async def extract_twitter(url: str, platform: str) -> Optional[Dict[str, Any]]:
+    m = re.search(r"/status(?:es)?/(\d+)", url)
+    if not m:
+        return None
+    status_id = m.group(1)
+    um = re.search(r"(?:\.com|\.net)/([^/?#]+)/(?:web/)?status", url)
+    user = um.group(1) if um and um.group(1).lower() not in ("i", "web") else "i"
 
-        result.append(
-            {
-                "token": token,
-                "label": label,
-                "height": h,
-                "size_mb": size_info["size_mb"],
-                "is_estimated": size_info["is_estimated"],
-                "direct_url": f["url"],
-                "media_type": "video",
-            }
-        )
+    syn_token = "".join(random.choices("123456789abcdefghijklmnopqrstuvwxyz", k=10))
+    sources = [
+        ("fx", f"https://api.fxtwitter.com/{user}/status/{status_id}",
+         {"User-Agent": UA_BROWSER}, parse_fxtwitter),
+        ("vx", f"https://api.vxtwitter.com/{user}/status/{status_id}",
+         {"User-Agent": UA_BROWSER}, parse_vxtwitter),
+        ("syndication",
+         f"https://cdn.syndication.twimg.com/tweet-result?id={status_id}&lang=en&token={syn_token}",
+         {"User-Agent": UA_GOOGLEBOT}, parse_syndication),
+    ]
+    if user != "i":
+        sources.insert(1, ("fx-i", f"https://api.fxtwitter.com/i/status/{status_id}",
+                           {"User-Agent": UA_BROWSER}, parse_fxtwitter))
 
-    return result
+    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(12.0)) as client:
+        for _name, api, hdrs, parser in sources:
+            try:
+                r = await client.get(api, headers=hdrs)
+                if r.status_code != 200:
+                    continue
+                text, items = parser(r.json())
+                res = await tw_items_to_result(text, items, status_id)
+                if res:
+                    return res
+            except Exception:
+                continue
+    return None
 
+
+# ───────────────────────── yt-dlp ─────────────────────────
+
+def _cookie_file() -> Optional[str]:
+    """اختياري: ضع محتوى cookies.txt في متغير البيئة COOKIES_TXT على Render."""
+    content = os.environ.get("COOKIES_TXT")
+    if not content:
+        return None
+    path = os.path.join(tempfile.gettempdir(), "vv_cookies.txt")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path
+    except Exception:
+        return None
+
+
+def _ydl_extract(url: str) -> Dict[str, Any]:
+    base_opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": False,
+        "playlistend": MAX_ITEMS,
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+        "http_headers": {"User-Agent": UA_BROWSER},
+        "ignore_no_formats_error": True,
+        "socket_timeout": 20,
+        "retries": 2,
+        "extractor_retries": 2,
+        "cachedir": False,
+    }
+    ck = _cookie_file()
+    if ck:
+        base_opts["cookiefile"] = ck
+
+    attempts: List[Dict[str, Any]] = []
+    try:
+        import curl_cffi  # noqa: F401
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        attempts.append({**base_opts, "impersonate": ImpersonateTarget.from_str("chrome")})
+    except Exception:
+        pass
+    attempts.append(base_opts)
+
+    last_err: Optional[Exception] = None
+    for opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=False)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    raise last_err or RuntimeError("yt-dlp failed")
+
+
+def _best_http_formats(info: Dict[str, Any]) -> List[Dict[str, Any]]:
+    formats = info.get("formats") or []
+
+    def ok(f: Dict[str, Any]) -> bool:
+        return bool(f.get("url")) and f.get("protocol") in (None, "http", "https")
+
+    has_v = lambda f: f.get("vcodec") not in (None, "none")  # noqa: E731
+    has_a = lambda f: f.get("acodec") not in (None, "none")  # noqa: E731
+    tiers = [
+        [f for f in formats if ok(f) and f.get("ext") == "mp4" and has_v(f) and has_a(f)],
+        [f for f in formats if ok(f) and f.get("ext") == "mp4" and has_v(f)],
+        [f for f in formats if ok(f) and has_v(f) and has_a(f)],
+        [f for f in formats if ok(f) and has_v(f)],
+    ]
+    cands = next((t for t in tiers if t), [])
+    by_h: Dict[int, Dict[str, Any]] = {}
+    for f in cands:
+        h = f.get("height") or 0
+        cur = by_h.get(h)
+        if not cur or (f.get("tbr") or 0) > (cur.get("tbr") or 0):
+            by_h[h] = f
+    out = sorted(by_h.values(), key=lambda f: f.get("height") or 0, reverse=True)
+    if not out and info.get("url") and (info.get("ext") in VID_EXTS or has_v(info)):
+        out = [{
+            "url": info["url"], "height": info.get("height") or 0,
+            "http_headers": info.get("http_headers"), "filesize": info.get("filesize"),
+            "filesize_approx": info.get("filesize_approx"), "tbr": info.get("tbr"),
+            "ext": info.get("ext") or "mp4",
+        }]
+    return out[:6]
+
+
+async def _formats_from_info(info: Dict[str, Any], base: str, prefix: str = "") -> List[Dict[str, Any]]:
+    duration = info.get("duration")
+    default_headers = info.get("http_headers") or {"User-Agent": UA_BROWSER}
+    tasks = []
+
+    vids = _best_http_formats(info)
+    for f in vids:
+        h = f.get("height") or 0
+        exact = f.get("filesize")
+        est = f.get("filesize_approx")
+        if not est and f.get("tbr") and duration:
+            est = int(f["tbr"] * 1000 / 8 * duration)
+        f_ext = f.get("ext") if f.get("ext") in VID_EXTS else "mp4"
+        tasks.append(make_format(
+            f["url"], f.get("http_headers") or default_headers, base, "video",
+            f"{prefix}{hd_label(h)}", h, f_ext,
+            int(exact) if isinstance(exact, (int, float)) and exact > 0 else None,
+            int(est) if isinstance(est, (int, float)) and est > 0 else None))
+
+    if not vids:
+        # منشور صورة؟
+        img_url = None
+        if info.get("ext") in IMG_EXTS and info.get("url"):
+            img_url = info["url"]
+        elif info.get("thumbnails") and not info.get("formats"):
+            ths = [t for t in info["thumbnails"] if t.get("url")]
+            if ths:
+                ths.sort(key=lambda t: (t.get("width") or 0) * (t.get("height") or 0), reverse=True)
+                img_url = ths[0]["url"]
+        if img_url:
+            tasks.append(_image_format(img_url, None, base, f"{prefix}صورة بجودة أصلية"))
+
+    return [f for f in await asyncio.gather(*tasks) if f]
+
+
+async def extract_ytdlp(url: str, platform: str) -> Optional[Dict[str, Any]]:
+    info = await asyncio.to_thread(_ydl_extract, url)
+    if not info:
+        return None
+    title = info.get("title") or "Video"
+    base = sanitize_filename(title)
+
+    entries = [e for e in (info.get("entries") or []) if e]
+    formats: List[Dict[str, Any]] = []
+    if len(entries) > 1:
+        for i, e in enumerate(entries[:MAX_ITEMS]):
+            fs = await _formats_from_info(e, f"{base}_{i + 1}", prefix=f"{i + 1}. ")
+            formats.extend(fs[:2])
+    else:
+        node = entries[0] if entries else info
+        formats = await _formats_from_info(node, base)
+        info = node
+
+    if not formats:
+        return None
+    return build_result(title, platform, formats, info.get("thumbnail"), info.get("duration"))
+
+
+# ───────────────────────── استخراج من صفحة HTML ─────────────────────────
+
+def parse_meta(html: str) -> Dict[str, List[str]]:
+    metas: Dict[str, List[str]] = {}
+    for tag in re.findall(r"<meta\s[^>]*>", html, re.I):
+        key = re.search(r'(?:property|name|itemprop)\s*=\s*["\']([^"\']+)["\']', tag, re.I)
+        val = re.search(r'content\s*=\s*"([^"]*)"|content\s*=\s*\'([^\']*)\'', tag, re.I)
+        if key and val:
+            metas.setdefault(key.group(1).lower(), []).append(unescape_url(val.group(1) or val.group(2) or ""))
+    return metas
+
+
+def parse_html_media(html: str) -> Tuple[str, List[str], List[str]]:
+    metas = parse_meta(html)
+    title = ""
+    for k in ("og:title", "twitter:title"):
+        if metas.get(k):
+            title = metas[k][0]
+            break
+    if not title:
+        m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+        title = htmllib.unescape(m.group(1)).strip() if m else ""
+
+    videos: List[str] = []
+    images: List[str] = []
+    for k in ("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream"):
+        videos += metas.get(k, [])
+    for k in ("og:image:secure_url", "og:image:url", "og:image", "twitter:image", "twitter:image:src"):
+        images += metas.get(k, [])
+
+    for m in re.finditer(r"<(?:video|source)\b[^>]*\bsrc\s*=\s*[\"']([^\"']+)[\"']", html, re.I):
+        videos.append(unescape_url(m.group(1)))
+    for m in re.finditer(
+            r'"(?:contentUrl|videoUrl|video_url|playbackUrl|mediaUrl|previewUrl|downloadUrl)"\s*:\s*"([^"]+)"', html):
+        videos.append(unescape_url(m.group(1)))
+    for m in re.finditer(r'"(?:display_url|image_url|thumbnailUrl)"\s*:\s*"([^"]+)"', html):
+        images.append(unescape_url(m.group(1)))
+    for m in re.finditer(r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)["\']', html, re.I):
+        images.append(unescape_url(m.group(1)))
+
+    unesc = html.replace("\\u002F", "/").replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+    videos += re.findall(r'https?://[^\s"\'<>\\]+?\.mp4[^\s"\'<>\\]*', unesc)
+    videos += re.findall(r'https?://[^\s"\'<>\\]*sc-cdn\.net[^\s"\'<>\\]*', unesc)
+
+    def dedupe(seq: List[str]) -> List[str]:
+        seen, out = set(), []
+        for u in seq:
+            u = u.strip()
+            if u.startswith("//"):
+                u = "https:" + u
+            if u.startswith("http") and u not in seen:
+                seen.add(u)
+                out.append(u)
+        return out
+
+    videos = [u for u in dedupe(videos) if not re.search(r"/embed|\.html?(\?|$)|\.m3u8", u, re.I)]
+    images = [u for u in dedupe(images)
+              if not re.search(r"favicon|/logo|sprite|static\.cdninstagram\.com/rsrc|\.ico(\?|$)", u, re.I)]
+    return title, videos, images
+
+
+async def extract_from_html(url: str, platform: str) -> Optional[Dict[str, Any]]:
+    uas = [UA_FACEBOOK, UA_BROWSER, UA_TWITTERBOT, UA_GOOGLEBOT]
+    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(15.0)) as client:
+        for ua in uas:
+            try:
+                hdrs = dict(BROWSER_HEADERS)
+                hdrs["User-Agent"] = ua
+                r = await client.get(url, headers=hdrs)
+                if r.status_code >= 400:
+                    continue
+                ct = (r.headers.get("content-type") or "").lower()
+                if ct and "html" not in ct and "xml" not in ct and "json" not in ct:
+                    continue
+                title, videos, images = parse_html_media(r.text)
+                base = sanitize_filename(title or f"{platform} media")
+                media_headers = {"User-Agent": UA_BROWSER, "Referer": str(r.url)}
+
+                for v in videos[:6]:
+                    size, ctype, status = await probe_media(v, media_headers)
+                    if 0 < status < 400 and (ctype.startswith("video/") or ext_from_url(v) in VID_EXTS):
+                        fmt = await make_format(v, media_headers, base, "video", "أفضل جودة متاحة", 0,
+                                                CT_TO_EXT.get(ctype) or "mp4", size)
+                        return build_result(title or f"{platform} media", platform, [fmt],
+                                            images[0] if images else None)
+
+                for im in images[:4]:
+                    big = twimg_orig(im)
+                    fmt = await _image_format(big, im if big != im else None, base, "صورة بجودة أصلية")
+                    if fmt:
+                        return build_result(title or f"{platform} media", platform, [fmt])
+            except Exception:
+                continue
+    return None
+
+
+# ───────────────────────── إنستقرام (صفحة التضمين) ─────────────────────────
+
+async def extract_instagram_embed(url: str, platform: str) -> Optional[Dict[str, Any]]:
+    m = re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+    if not m:
+        return None
+    code = m.group(1)
+    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(15.0)) as client:
+        r = await client.get(f"https://www.instagram.com/p/{code}/embed/captioned/", headers=dict(BROWSER_HEADERS))
+        if r.status_code >= 400:
+            return None
+        page = r.text
+        unesc = page.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
+        base = sanitize_filename(f"instagram_{code}")
+        media_headers = {"User-Agent": UA_BROWSER, "Referer": "https://www.instagram.com/"}
+
+        vids = [unescape_url(v) for v in re.findall(r'"video_url"\s*:\s*"([^"]+)"', page)]
+        vids += re.findall(r'<video[^>]+src="([^"]+)"', unesc)
+        for v in vids:
+            size, _ctype, status = await probe_media(v, media_headers)
+            if 0 < status < 400:
+                fmt = await make_format(v, media_headers, base, "video", "أفضل جودة متاحة", 0, "mp4", size)
+                return build_result(f"Instagram {code}", platform, [fmt])
+
+        imgs = [unescape_url(u) for u in re.findall(r'"display_url"\s*:\s*"([^"]+)"', page)]
+        imgs += re.findall(r'class="EmbeddedMediaImage"[^>]*\ssrc="([^"]+)"', unesc)
+        imgs += re.findall(r'<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src="([^"]+)"', unesc)
+        seen: List[str] = []
+        for u in imgs:
+            u = htmllib.unescape(u)
+            if u.startswith("http") and u not in seen:
+                seen.append(u)
+        formats = []
+        for i, u in enumerate(seen[:MAX_ITEMS]):
+            multi = len(seen) > 1
+            fmt = await _image_format(u, None, f"{base}_{i + 1}" if multi else base,
+                                      f"{i + 1}. صورة بجودة أصلية" if multi else "صورة بجودة أصلية")
+            if fmt:
+                formats.append(fmt)
+        if formats:
+            return build_result(f"Instagram {code}", platform, formats)
+    return None
+
+
+# ───────────────────────── رابط مباشر لصورة/فيديو ─────────────────────────
+
+async def extract_direct(url: str, platform: str) -> Optional[Dict[str, Any]]:
+    headers = {"User-Agent": UA_BROWSER}
+    size, ctype, status = await probe_media(url, headers)
+    if status == 0 or status >= 400:
+        return None
+    is_img = ctype.startswith("image/")
+    is_vid = ctype.startswith("video/")
+    if not (is_img or is_vid):
+        return None
+    name = os.path.splitext(os.path.basename(urlparse(url).path))[0] or ("image" if is_img else "video")
+    base = sanitize_filename(name)
+    if is_img:
+        best = twimg_orig(url)
+        fmt = await _image_format(best, url if best != url else None, base, "صورة بجودة أصلية")
+        if not fmt:
+            return None
+    else:
+        fmt = await make_format(url, headers, base, "video", "أفضل جودة متاحة", 0,
+                                CT_TO_EXT.get(ctype) or "mp4", size)
+    return build_result(name, platform, [fmt])
+
+
+def looks_like_direct_media(url: str) -> bool:
+    return bool(ext_from_url(url)) or host_is(host_of(url), "pbs.twimg.com", "i.imgur.com", "i.pinimg.com",
+                                              "video.twimg.com")
+
+
+# ───────────────────────── نقاط النهاية ─────────────────────────
 
 @app.get("/")
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "VideoVault Extractor v3"}
+    return {"status": "ok", "service": "VideoVault Extractor v4"}
 
 
 @app.post("/extract")
-async def extract_video(req: ExtractRequest):
-    url = req.url.strip()
-    if not url.startswith(("http://", "https://")):
+async def extract_media(req: ExtractRequest):
+    url = clean_url(req.url)
+    if not url:
         raise HTTPException(status_code=400, detail="الرابط غير صالح، تأكد من نسخه بشكل كامل.")
 
     cleanup_cache()
+    url = await expand_short_url(url)
     platform = detect_platform(url)
+    direct_first = looks_like_direct_media(url)
 
-    # لتويتر/X: استخدام FxTwitter/VxTwitter أولاً لأنه أسرع ولا يتعرض لحظر 403
+    steps: List[Tuple[str, Any, float]] = []
+    if direct_first:
+        steps.append(("direct", extract_direct, 15))
     if platform == "twitter":
-        tw_res = await extract_twitter_fx(url)
-        if tw_res:
-            return tw_res
+        steps.append(("twitter", extract_twitter, 30))
+    steps.append(("yt-dlp", extract_ytdlp, 45))
+    if platform == "instagram":
+        steps.append(("instagram-embed", extract_instagram_embed, 20))
+    if not direct_first:
+        steps.append(("direct", extract_direct, 15))
+    steps.append(("html", extract_from_html, 25))
 
-    ydl_opts = {
-        "format": "best[ext=mp4]/best",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "nocheckcertificate": True,
-        "geo_bypass": True,
-        "http_headers": BROWSER_HEADERS,
-    }
-
-    yt_err = None
-    info = None
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-    except Exception as e:
-        yt_err = str(e)
-
-    if info:
-        title = info.get("title") or "Video"
-        safe_name = sanitize_filename(title) + ".mp4"
+    deadline = time.monotonic() + 105
+    errors: List[str] = []
+    for name, fn, limit in steps:
+        remaining = deadline - time.monotonic()
+        if remaining <= 3:
+            break
         try:
-            quality_list = await collect_quality_formats(info, safe_name)
-            first = quality_list[0]
-            return {
-                "token": first["token"],
-                "title": title,
-                "platform": platform,
-                "media_type": "video",
-                "thumbnail": info.get("thumbnail"),
-                "duration": info.get("duration"),
-                "filesize": first["size_mb"],
-                "filename": safe_name,
-                "direct_url": first["direct_url"],
-                "formats": quality_list,
-            }
-        except ValueError:
-            pass
+            res = await asyncio.wait_for(fn(url, platform), timeout=min(limit, remaining))
+            if res and res.get("formats"):
+                return res
+        except asyncio.TimeoutError:
+            errors.append(f"{name}: timeout")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name}: {str(e)[:140]}")
 
-    # بديل ذكي لسناب شات ومنشورات الصور (إنستقرام / فيسبوك)
-    fallback = await extract_snapchat_or_image_fallback(url, platform)
-    if fallback:
-        return fallback
+    detail = "تعذر استخراج الوسائط. تأكد أن المنشور عام وليس خاصاً، ثم أعد المحاولة."
+    if errors:
+        detail += " (" + " | ".join(errors)[:260] + ")"
+    raise HTTPException(status_code=400, detail=detail)
 
-    detail_msg = "تعذر استخراج الوسائط. تأكد أن المنشور عام وليس خاصاً."
-    if yt_err:
-        detail_msg += f" ({yt_err[:100]})"
-    raise HTTPException(status_code=400, detail=detail_msg)
+
+@app.get("/size/{token}")
+async def get_size(token: str):
+    """يحسب حجم الملف عند الطلب (يستخدمه التطبيق إذا لم يظهر الحجم)."""
+    item = CACHE.get(token)
+    if not item:
+        raise HTTPException(status_code=404, detail="انتهت صلاحية الرابط.")
+    if item.get("size_bytes"):
+        return {"size_mb": mb(item["size_bytes"]), "is_estimated": False}
+    size, _, _ = await probe_media(item["direct_url"], item.get("headers"))
+    if size:
+        item["size_bytes"] = size
+        return {"size_mb": mb(size), "is_estimated": False}
+    return {"size_mb": None, "is_estimated": True}
 
 
 @app.get("/file/{token}")
@@ -542,37 +913,55 @@ async def download_file(token: str):
         raise HTTPException(status_code=404, detail="انتهت صلاحية رابط التحميل، أعد المحاولة.")
 
     direct_url = item["direct_url"]
-    headers = dict(item.get("headers") or {})
-    filename = item.get("filename") or "video.mp4"
-    media_type = "image/jpeg" if item.get("media_type") == "image" else "video/mp4"
+    ext = item.get("ext") or ("jpg" if item.get("media_type") == "image" else "mp4")
+    filename = item.get("filename") or f"media.{ext}"
+    media_type = EXT_TO_MIME.get(ext) or ("image/jpeg" if item.get("media_type") == "image" else "video/mp4")
 
-    client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60.0, read=120.0))
+    base_headers = dict(item.get("headers") or {})
+    base_headers["Accept-Encoding"] = "identity"
+    parsed = urlparse(direct_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}/"
+    header_attempts = [
+        base_headers,
+        {"User-Agent": UA_BROWSER, "Accept-Encoding": "identity"},
+        {"User-Agent": UA_BROWSER, "Referer": origin, "Accept-Encoding": "identity"},
+    ]
+
+    client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0))
+    resp = None
+    last_status = 0
+    for hdrs in header_attempts:
+        try:
+            req = client.build_request("GET", direct_url, headers=hdrs)
+            resp = await client.send(req, stream=True)
+            last_status = resp.status_code
+            if resp.status_code < 400:
+                break
+            await resp.aclose()
+            resp = None
+        except Exception:
+            resp = None
+    if resp is None:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"فشل جلب الملف من المصدر ({last_status}).")
+
+    length = resp.headers.get("content-length")
+    if not (length and length.isdigit()) and item.get("size_bytes"):
+        length = str(item["size_bytes"])
 
     async def iter_stream():
         try:
-            async with client.stream("GET", direct_url, headers=headers) as resp:
-                if resp.status_code >= 400:
-                    raise HTTPException(status_code=502, detail="فشل جلب الملف من المصدر.")
-                async for chunk in resp.aiter_bytes(chunk_size=65536):
-                    yield chunk
+            async for chunk in resp.aiter_raw(chunk_size=65536):
+                yield chunk
         finally:
+            await resp.aclose()
             await client.aclose()
 
-    resp_headers = {
+    out_headers = {
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
         "Cache-Control": "no-store",
     }
+    if length and length.isdigit():
+        out_headers["Content-Length"] = length
 
-    try:
-        head_resp = await client.head(direct_url, headers=headers)
-        cl = head_resp.headers.get("content-length")
-        if cl and cl.isdigit():
-            resp_headers["Content-Length"] = cl
-    except Exception:
-        pass
-
-    return StreamingResponse(
-        iter_stream(),
-        media_type=media_type,
-        headers=resp_headers,
-    )
+    return StreamingResponse(iter_stream(), media_type=media_type, headers=out_headers)
