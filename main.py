@@ -1,7 +1,7 @@
 import re
 import time
 import uuid
-from typing import Dict, Any
+from typing import Dict, Any, List
 from urllib.parse import quote
 
 import httpx
@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="VideoVault Extractor API", version="1.0.0")
+app = FastAPI(title="VideoVault Extractor API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,7 +21,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ذاكرة مؤقتة لحفظ روابط التحميل المستخرجة لمدة 30 دقيقة
 CACHE: Dict[str, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 1800
 
@@ -35,8 +34,8 @@ def cleanup_cache() -> None:
     expired = [k for k, v in CACHE.items() if now - v["created_at"] > CACHE_TTL_SECONDS]
     for k in expired:
         CACHE.pop(k, None)
-    if len(CACHE) > 200:
-        oldest = sorted(CACHE.items(), key=lambda x: x[1]["created_at"])[:50]
+    if len(CACHE) > 300:
+        oldest = sorted(CACHE.items(), key=lambda x: x[1]["created_at"])[:80]
         for k, _ in oldest:
             CACHE.pop(k, None)
 
@@ -49,6 +48,8 @@ def detect_platform(url: str) -> str:
         return "instagram"
     if "facebook.com" in lower or "fb.watch" in lower or "fb.com" in lower:
         return "facebook"
+    if "twitter.com" in lower or "x.com" in lower or "t.co/" in lower:
+        return "twitter"
     return "other"
 
 
@@ -59,49 +60,125 @@ def sanitize_filename(name: str) -> str:
     return cleaned[:60]
 
 
-def pick_best_mp4_format(info: Dict[str, Any]) -> Dict[str, Any]:
+def estimate_size_mb(fmt: Dict[str, Any], duration: Any) -> Dict[str, Any]:
+    size = fmt.get("filesize") or fmt.get("filesize_approx")
+    if size and isinstance(size, (int, float)) and size > 0:
+        return {"size_mb": round(size / (1024 * 1024), 2), "is_estimated": False}
+
+    tbr = fmt.get("tbr")
+    if tbr and duration and isinstance(tbr, (int, float)) and isinstance(duration, (int, float)):
+        # tbr بالكيلوبت/ثانية -> ميجابايت
+        est_mb = (tbr * 1000 / 8) * duration / (1024 * 1024)
+        if est_mb > 0.05:
+            return {"size_mb": round(est_mb, 2), "is_estimated": True}
+
+    return {"size_mb": None, "is_estimated": True}
+
+
+def collect_quality_formats(info: Dict[str, Any], safe_name: str) -> List[Dict[str, Any]]:
     formats = info.get("formats") or []
-    # نبحث أولاً عن صيغة mp4 تحتوي على فيديو وصوت معاً
-    combined_mp4 = [
+    duration = info.get("duration")
+    default_headers = info.get("http_headers") or {}
+
+    # 1. صيغ MP4 مباشرة تحتوي فيديو وصوت
+    candidates = [
         f
         for f in formats
         if f.get("url")
         and f.get("ext") == "mp4"
         and f.get("vcodec") not in (None, "none")
         and f.get("acodec") not in (None, "none")
+        and f.get("protocol") in (None, "http", "https")
     ]
-    if combined_mp4:
-        combined_mp4.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
-        return combined_mp4[0]
 
-    # بديل: أي صيغة تحتوي على فيديو وصوت معاً
-    combined_any = [
-        f
-        for f in formats
-        if f.get("url")
-        and f.get("vcodec") not in (None, "none")
-        and f.get("acodec") not in (None, "none")
-    ]
-    if combined_any:
-        combined_any.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
-        return combined_any[0]
+    # 2. لبعض المنصات مثل تويتر/X: قد يكون الصوت مدمجاً لكن acodec غير مذكور
+    if not candidates:
+        candidates = [
+            f
+            for f in formats
+            if f.get("url")
+            and f.get("ext") == "mp4"
+            and f.get("vcodec") not in (None, "none")
+            and f.get("protocol") in (None, "http", "https")
+        ]
 
-    # بديل أخير: الرابط المباشر الأعلى في info
-    if info.get("url"):
-        return {
-            "url": info["url"],
-            "http_headers": info.get("http_headers") or {},
-            "filesize": info.get("filesize") or info.get("filesize_approx"),
-            "ext": info.get("ext") or "mp4",
+    # 3. أي صيغة أخرى تحتوي فيديو وصوت
+    if not candidates:
+        candidates = [
+            f
+            for f in formats
+            if f.get("url")
+            and f.get("vcodec") not in (None, "none")
+            and f.get("acodec") not in (None, "none")
+            and f.get("protocol") in (None, "http", "https")
+        ]
+
+    # تجميع حسب الدقة (height) واختيار أعلى جودة لكل دقة
+    by_height: Dict[int, Dict[str, Any]] = {}
+    for f in candidates:
+        h = f.get("height") or 0
+        existing = by_height.get(h)
+        if not existing or (f.get("tbr") or 0) > (existing.get("tbr") or 0):
+            by_height[h] = f
+
+    sorted_formats = sorted(by_height.values(), key=lambda f: f.get("height") or 0, reverse=True)
+
+    # احتياط أخير إذا لم نجد في formats
+    if not sorted_formats and info.get("url"):
+        sorted_formats = [
+            {
+                "url": info["url"],
+                "height": info.get("height") or 0,
+                "http_headers": default_headers,
+                "filesize": info.get("filesize") or info.get("filesize_approx"),
+                "tbr": info.get("tbr"),
+            }
+        ]
+
+    if not sorted_formats:
+        raise ValueError("لم يتم العثور على رابط فيديو مباشر لهذا المنشور.")
+
+    result: List[Dict[str, Any]] = []
+    for f in sorted_formats[:6]:
+        h = f.get("height") or 0
+        if h >= 1080:
+            label = f"{h}p (جودة عالية HD)"
+        elif h >= 720:
+            label = f"{h}p (HD)"
+        elif h > 0:
+            label = f"{h}p"
+        else:
+            label = "أفضل جودة متاحة"
+
+        size_info = estimate_size_mb(f, duration)
+        token = uuid.uuid4().hex
+        headers = f.get("http_headers") or default_headers
+
+        CACHE[token] = {
+            "direct_url": f["url"],
+            "headers": headers,
+            "filename": safe_name,
+            "created_at": time.time(),
         }
 
-    raise ValueError("لم يتم العثور على رابط فيديو مباشر")
+        result.append(
+            {
+                "token": token,
+                "label": label,
+                "height": h,
+                "size_mb": size_info["size_mb"],
+                "is_estimated": size_info["is_estimated"],
+                "direct_url": f["url"],
+            }
+        )
+
+    return result
 
 
 @app.get("/")
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "VideoVault Extractor"}
+    return {"status": "ok", "service": "VideoVault Extractor v2"}
 
 
 @app.post("/extract")
@@ -119,6 +196,13 @@ async def extract_video(req: ExtractRequest):
         "noplaylist": True,
         "nocheckcertificate": True,
         "geo_bypass": True,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        },
     }
 
     try:
@@ -132,32 +216,25 @@ async def extract_video(req: ExtractRequest):
             detail=f"تعذر استخراج الفيديو. تأكد أن المنشور عام وليس خاصاً. ({str(e)[:120]})",
         )
 
+    title = info.get("title") or "Video"
+    safe_name = sanitize_filename(title) + ".mp4"
+
     try:
-        chosen = pick_best_mp4_format(info)
+        quality_list = collect_quality_formats(info, safe_name)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    token = uuid.uuid4().hex
-    title = info.get("title") or "Video"
-    safe_name = sanitize_filename(title) + ".mp4"
-    headers = chosen.get("http_headers") or info.get("http_headers") or {}
-
-    CACHE[token] = {
-        "direct_url": chosen["url"],
-        "headers": headers,
-        "filename": safe_name,
-        "created_at": time.time(),
-    }
-
+    first = quality_list[0]
     return {
-        "token": token,
+        "token": first["token"],
         "title": title,
         "platform": detect_platform(url),
         "thumbnail": info.get("thumbnail"),
         "duration": info.get("duration"),
-        "filesize": chosen.get("filesize") or chosen.get("filesize_approx"),
+        "filesize": first["size_mb"],
         "filename": safe_name,
-        "direct_url": chosen["url"],
+        "direct_url": first["direct_url"],
+        "formats": quality_list,
     }
 
 
@@ -183,7 +260,6 @@ async def download_file(token: str):
         finally:
             await client.aclose()
 
-    # قراءة الترويسة أولاً لمعرفة الحجم إن وجد
     resp_headers = {
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
         "Cache-Control": "no-store",
