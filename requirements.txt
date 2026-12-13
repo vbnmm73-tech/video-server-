@@ -1,5 +1,5 @@
-fastapi==0.115.6
-uvicorn[standard]==0.32.1
+fastapi
+uvicorn[standard]
 yt-dlp>=2024.11.18
-httpx==0.28.1
-pydantic==2.10.3
+httpx
+pydantic
