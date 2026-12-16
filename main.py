@@ -3,6 +3,7 @@ import html as htmllib
 import os
 import random
 import re
+import shutil
 import tempfile
 import time
 import uuid
@@ -65,6 +66,25 @@ SHORT_HOSTS = (
 
 # أقصى عدد عناصر في المنشور المتعدد (ألبوم)
 MAX_ITEMS = 10
+# أقصى حجم لكل ملف عند دمج الصوت مع الفيديو
+MAX_MERGE_BYTES = 400 * 1024 * 1024
+
+_FFMPEG: Dict[str, Optional[str]] = {}
+
+
+def _ffmpeg_path() -> Optional[str]:
+    """مسار ffmpeg (النظام أو الحزمة imageio-ffmpeg)."""
+    if "p" in _FFMPEG:
+        return _FFMPEG["p"]
+    path = shutil.which("ffmpeg")
+    if not path:
+        try:
+            import imageio_ffmpeg
+            path = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            path = None
+    _FFMPEG["p"] = path
+    return path
 
 
 class ExtractRequest(BaseModel):
@@ -251,7 +271,8 @@ async def expand_short_url(url: str) -> str:
 # ───────────────────────── بناء النتائج ─────────────────────────
 
 def register(direct_url: str, headers: Optional[Dict[str, str]], filename: str,
-             media_type: str, ext: str, size_bytes: Optional[int] = None) -> str:
+             media_type: str, ext: str, size_bytes: Optional[int] = None,
+             audio_url: Optional[str] = None, audio_headers: Optional[Dict[str, str]] = None) -> str:
     token = uuid.uuid4().hex
     CACHE[token] = {
         "direct_url": direct_url,
@@ -260,6 +281,8 @@ def register(direct_url: str, headers: Optional[Dict[str, str]], filename: str,
         "media_type": media_type,
         "ext": ext,
         "size_bytes": size_bytes,
+        "audio_url": audio_url,
+        "audio_headers": audio_headers,
         "created_at": time.time(),
     }
     return token
@@ -275,6 +298,7 @@ async def make_format(
     ext: Optional[str] = None,
     exact_bytes: Optional[int] = None,
     est_bytes: Optional[int] = None,
+    audio: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """يبني عنصر جودة واحد ويحسب حجمه الفعلي (أو التقديري إن تعذر)."""
     size_bytes = exact_bytes
@@ -282,13 +306,23 @@ async def make_format(
     if not size_bytes:
         size_bytes, ctype, _ = await probe_media(url, headers)
     is_est = False
+    if audio:
+        a_size = audio.get("size")
+        if not a_size:
+            a_size, _, _ = await probe_media(audio["url"], audio.get("headers"))
+        if size_bytes and a_size:
+            size_bytes += a_size
+        elif size_bytes:
+            is_est = True  # حجم الصوت غير معروف: الإجمالي تقريبي
     if not size_bytes and est_bytes:
         size_bytes, is_est = est_bytes, True
 
     if not ext:
         ext = CT_TO_EXT.get(ctype) or ext_from_url(url) or ("jpg" if media_type == "image" else "mp4")
     filename = f"{base_name}.{ext}"
-    token = register(url, headers, filename, media_type, ext, None if is_est else size_bytes)
+    token = register(url, headers, filename, media_type, ext, None if is_est else size_bytes,
+                     audio["url"] if audio else None,
+                     audio.get("headers") if audio else None)
     return {
         "token": token,
         "label": label,
@@ -581,28 +615,58 @@ def _ydl_extract(url: str) -> Dict[str, Any]:
 
 
 def _best_http_formats(info: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """يختار الجودات. إنستقرام/فيسبوك يفصلان الصورة عن الصوت (DASH)،
+    فندمجهما بـ ffmpeg حتى لا ينزل الفيديو بدون صوت."""
     formats = info.get("formats") or []
+    has_ffmpeg = _ffmpeg_path() is not None
 
     def ok(f: Dict[str, Any]) -> bool:
         return bool(f.get("url")) and f.get("protocol") in (None, "http", "https")
 
-    has_v = lambda f: f.get("vcodec") not in (None, "none")  # noqa: E731
-    has_a = lambda f: f.get("acodec") not in (None, "none")  # noqa: E731
-    tiers = [
-        [f for f in formats if ok(f) and f.get("ext") == "mp4" and has_v(f) and has_a(f)],
-        [f for f in formats if ok(f) and f.get("ext") == "mp4" and has_v(f)],
-        [f for f in formats if ok(f) and has_v(f) and has_a(f)],
-        [f for f in formats if ok(f) and has_v(f)],
-    ]
-    cands = next((t for t in tiers if t), [])
-    by_h: Dict[int, Dict[str, Any]] = {}
-    for f in cands:
+    def has_video(f: Dict[str, Any]) -> bool:
+        return f.get("vcodec") != "none" and (f.get("vcodec") is not None or bool(f.get("height")))
+
+    def muxed(f: Dict[str, Any]) -> bool:
+        return ok(f) and has_video(f) and f.get("acodec") != "none"
+
+    def video_only(f: Dict[str, Any]) -> bool:
+        return ok(f) and has_video(f) and f.get("acodec") == "none"
+
+    def audio_only(f: Dict[str, Any]) -> bool:
+        return ok(f) and f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
+
+    def pick(cands: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        by_h: Dict[int, Dict[str, Any]] = {}
+        for f in cands:
+            h = f.get("height") or 0
+            cur = by_h.get(h)
+            key = (f.get("ext") == "mp4", f.get("tbr") or 0)
+            if not cur or key > (cur.get("ext") == "mp4", cur.get("tbr") or 0):
+                by_h[h] = f
+        return sorted(by_h.values(), key=lambda f: f.get("height") or 0, reverse=True)
+
+    muxed_best = pick([f for f in formats if muxed(f)])
+    vonly_best = pick([f for f in formats if video_only(f)])
+    audios = [f for f in formats if audio_only(f)]
+    best_audio = max(
+        audios, key=lambda f: (f.get("ext") in ("m4a", "mp4"), f.get("abr") or f.get("tbr") or 0)
+    ) if audios else None
+
+    out: List[Dict[str, Any]] = list(muxed_best)
+    max_muxed = max([f.get("height") or 0 for f in muxed_best], default=0)
+    for f in vonly_best:
         h = f.get("height") or 0
-        cur = by_h.get(h)
-        if not cur or (f.get("tbr") or 0) > (cur.get("tbr") or 0):
-            by_h[h] = f
-    out = sorted(by_h.values(), key=lambda f: f.get("height") or 0, reverse=True)
-    if not out and info.get("url") and (info.get("ext") in VID_EXTS or has_v(info)):
+        if best_audio:
+            if has_ffmpeg and (not muxed_best or h > max_muxed):
+                out.append({**f, "audio": best_audio})
+        elif not muxed_best:
+            out.append(f)  # فيديو بلا مسار صوت أصلاً
+    if not out and vonly_best:
+        # يوجد صوت منفصل لكن ffmpeg غير متوفر: ننبّه المستخدم
+        out = [{**f, "no_audio_note": True} for f in vonly_best]
+
+    out.sort(key=lambda f: f.get("height") or 0, reverse=True)
+    if not out and info.get("url") and (info.get("ext") in VID_EXTS or has_video(info)):
         out = [{
             "url": info["url"], "height": info.get("height") or 0,
             "http_headers": info.get("http_headers"), "filesize": info.get("filesize"),
@@ -625,11 +689,20 @@ async def _formats_from_info(info: Dict[str, Any], base: str, prefix: str = "") 
         if not est and f.get("tbr") and duration:
             est = int(f["tbr"] * 1000 / 8 * duration)
         f_ext = f.get("ext") if f.get("ext") in VID_EXTS else "mp4"
+        audio = None
+        if f.get("audio"):
+            a = f["audio"]
+            a_sz = a.get("filesize") or a.get("filesize_approx")
+            audio = {"url": a["url"], "headers": a.get("http_headers") or default_headers,
+                     "size": int(a_sz) if isinstance(a_sz, (int, float)) and a_sz > 0 else None}
+            f_ext = "mp4"
+        label = f"{prefix}{hd_label(h)}" + (" (بدون صوت)" if f.get("no_audio_note") else "")
         tasks.append(make_format(
             f["url"], f.get("http_headers") or default_headers, base, "video",
-            f"{prefix}{hd_label(h)}", h, f_ext,
+            label, h, f_ext,
             int(exact) if isinstance(exact, (int, float)) and exact > 0 else None,
-            int(est) if isinstance(est, (int, float)) and est > 0 else None))
+            int(est) if isinstance(est, (int, float)) and est > 0 else None,
+            audio=audio))
 
     if not vids:
         # منشور صورة؟
@@ -844,7 +917,7 @@ def looks_like_direct_media(url: str) -> bool:
 @app.get("/")
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "VideoVault Extractor v4"}
+    return {"status": "ok", "service": "VideoVault Extractor v4.1"}
 
 
 @app.post("/extract")
@@ -900,10 +973,72 @@ async def get_size(token: str):
     if item.get("size_bytes"):
         return {"size_mb": mb(item["size_bytes"]), "is_estimated": False}
     size, _, _ = await probe_media(item["direct_url"], item.get("headers"))
+    if size and item.get("audio_url"):
+        a_size, _, _ = await probe_media(item["audio_url"], item.get("audio_headers"))
+        size = size + a_size if a_size else None
     if size:
         item["size_bytes"] = size
         return {"size_mb": mb(size), "is_estimated": False}
     return {"size_mb": None, "is_estimated": True}
+
+
+async def _download_to(path: str, url: str, headers: Optional[Dict[str, str]]) -> bool:
+    attempts = [
+        {**(headers or {}), "Accept-Encoding": "identity"},
+        {"User-Agent": UA_BROWSER, "Accept-Encoding": "identity"},
+    ]
+    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as c:
+        for h in attempts:
+            try:
+                async with c.stream("GET", url, headers=h) as r:
+                    if r.status_code >= 400:
+                        continue
+                    total = 0
+                    with open(path, "wb") as f:
+                        async for chunk in r.aiter_raw(262144):
+                            total += len(chunk)
+                            if total > MAX_MERGE_BYTES:
+                                return False
+                            f.write(chunk)
+                    return total > 0
+            except Exception:
+                continue
+    return False
+
+
+async def _merge_av(token: str, item: Dict[str, Any]) -> Optional[str]:
+    """ينزّل الصورة والصوت ثم يدمجهما بدون إعادة ترميز. يرجع مسار الملف الناتج."""
+    ff = _ffmpeg_path()
+    if not ff:
+        return None
+    base = os.path.join(tempfile.gettempdir(), f"vv_{token}")
+    v_path, a_path, out_path = base + "_v.bin", base + "_a.bin", base + "_out.mp4"
+    try:
+        ok_v, ok_a = await asyncio.gather(
+            _download_to(v_path, item["direct_url"], item.get("headers")),
+            _download_to(a_path, item["audio_url"], item.get("audio_headers") or item.get("headers")),
+        )
+        if not (ok_v and ok_a):
+            return None
+        proc = await asyncio.create_subprocess_exec(
+            ff, "-y", "-loglevel", "error", "-i", v_path, "-i", a_path,
+            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", out_path,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return None
+        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            return out_path
+        return None
+    finally:
+        for pth in (v_path, a_path):
+            try:
+                os.remove(pth)
+            except OSError:
+                pass
 
 
 @app.get("/file/{token}")
@@ -916,6 +1051,32 @@ async def download_file(token: str):
     ext = item.get("ext") or ("jpg" if item.get("media_type") == "image" else "mp4")
     filename = item.get("filename") or f"media.{ext}"
     media_type = EXT_TO_MIME.get(ext) or ("image/jpeg" if item.get("media_type") == "image" else "video/mp4")
+
+    if item.get("audio_url"):
+        out_path = await _merge_av(token, item)
+        if not out_path:
+            raise HTTPException(status_code=502, detail="تعذر دمج الصوت مع الفيديو، أعد المحاولة.")
+        file_size = os.path.getsize(out_path)
+
+        async def iter_file():
+            try:
+                with open(out_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(262144)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+
+        return StreamingResponse(iter_file(), media_type="video/mp4", headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Content-Length": str(file_size),
+            "Cache-Control": "no-store",
+        })
 
     base_headers = dict(item.get("headers") or {})
     base_headers["Accept-Encoding"] = "identity"
